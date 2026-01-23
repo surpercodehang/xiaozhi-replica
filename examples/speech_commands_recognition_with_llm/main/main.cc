@@ -141,7 +141,7 @@ static AudioManager* audio_manager = nullptr;
 // VAD（语音活动检测）相关变量
 static bool vad_speech_detected = false;
 static int vad_silence_frames = 0;
-static const int VAD_SILENCE_FRAMES_REQUIRED = 20; // VAD检测到静音的帧数阈值（约600ms）
+static const int VAD_SILENCE_FRAMES_REQUIRED = 15; // VAD检测到静音的帧数阈值（约450ms，优化连续对话体验）
 
 // 💬 连续对话功能相关变量
 // 连续对话模式：第一次对话后，不需要再说唤醒词就能继续对话
@@ -214,7 +214,7 @@ static void on_websocket_event(const WebSocketClient::EventData& event)
             if (json_str) {
                 memcpy(json_str, event.data, event.data_len);
                 json_str[event.data_len] = '\0';
-                ESP_LOGI(TAG, "收到JSON消息: %s", json_str);
+                ESP_LOGI(TAG, "📩 收到文本消息: %s", json_str);
                 free(json_str);
             }
         }
@@ -525,20 +525,20 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "正在初始化语音活动检测（VAD）...");
     
     // 创建VAD实例，使用更精确的参数控制
-    // VAD_MODE_1: 中等灵敏度
-    // 16000Hz采样率，30ms帧长度，最小语音时长200ms，最小静音时长1000ms
-    vad_inst = vad_create_with_param(VAD_MODE_1, SAMPLE_RATE, 30, 200, 1000);
+    // VAD_MODE_0: 最灵敏（适合安静环境）
+    // 16000Hz采样率，30ms帧长度，最小语音时长100ms，最小静音时长600ms
+    vad_inst = vad_create_with_param(VAD_MODE_0, SAMPLE_RATE, 30, 100, 600);
     if (vad_inst == NULL) {
         ESP_LOGE(TAG, "创建VAD实例失败");
         return;
     }
     
     ESP_LOGI(TAG, "✓ VAD初始化成功");
-    ESP_LOGI(TAG, "  - VAD模式: 1 (中等灵敏度)");
+    ESP_LOGI(TAG, "  - VAD模式: 0 (高灵敏度 - 连续对话优化)");
     ESP_LOGI(TAG, "  - 采样率: %d Hz", SAMPLE_RATE);
     ESP_LOGI(TAG, "  - 帧长度: 30 ms");
-    ESP_LOGI(TAG, "  - 最小语音时长: 200 ms");
-    ESP_LOGI(TAG, "  - 最小静音时长: 1000 ms");
+    ESP_LOGI(TAG, "  - 最小语音时长: 100 ms");
+    ESP_LOGI(TAG, "  - 最小静音时长: 600 ms");
 
     // ⑧ 加载唤醒词检测模型（识别“你好小智”）
     ESP_LOGI(TAG, "正在加载唤醒词检测模型...");
@@ -836,6 +836,16 @@ extern "C" void app_main(void)
                 int samples = audio_chunksize / sizeof(int16_t);
                 audio_manager->addRecordingData(processed_audio, samples);
                 
+                // 🐛 调试日志：显示录音状态
+                static TickType_t last_debug_log = 0;
+                TickType_t now = xTaskGetTickCount();
+                if (now - last_debug_log > pdMS_TO_TICKS(2000)) {  // 每2秒打印一次状态
+                    ESP_LOGI(TAG, "📊 录音状态: 连续对话=%d, 实时传输=%d, 用户说话=%d, WebSocket连接=%d",
+                             is_continuous_conversation, is_realtime_streaming, 
+                             user_started_speaking, websocket_client ? websocket_client->isConnected() : 0);
+                    last_debug_log = now;
+                }
+                
                 // 📤 实时传输音频到服务器（边说边传，降低延迟）
                 if (is_realtime_streaming && websocket_client != nullptr && websocket_client->isConnected())
                 {
@@ -933,6 +943,18 @@ extern "C" void app_main(void)
                 // VAD会分析音频，判断是语音还是静音
                 vad_state_t vad_state = vad_process(vad_inst, processed_audio, SAMPLE_RATE, 30);
                 
+                // 🐛 调试日志：显示VAD状态
+                static int vad_speech_count = 0;
+                static int vad_silence_count = 0;
+                if (vad_state == VAD_SPEECH) {
+                    vad_speech_count++;
+                    if (vad_speech_count % 50 == 1) {  // 每50帧打印一次
+                        ESP_LOGI(TAG, "🎤 VAD检测到语音活动 (计数: %d)", vad_speech_count);
+                    }
+                } else {
+                    vad_silence_count++;
+                }
+                
                 // 如果VAD检测到有人说话
                 if (vad_state == VAD_SPEECH) {
                     vad_speech_detected = true;
@@ -944,9 +966,9 @@ extern "C" void app_main(void)
                     if (!is_realtime_streaming) {
                         is_realtime_streaming = true;
                         if (is_continuous_conversation) {
-                            ESP_LOGI(TAG, "连续对话：检测到说话，开始实时传输...");
+                            ESP_LOGI(TAG, "✅ 连续对话：VAD检测到说话，开始实时传输...");
                         } else {
-                            ESP_LOGI(TAG, "首次对话：检测到说话，开始实时传输...");
+                            ESP_LOGI(TAG, "✅ 首次对话：VAD检测到说话，开始实时传输...");
                         }
                     }
                     
@@ -961,9 +983,14 @@ extern "C" void app_main(void)
                     // 🤐 检测到静音（但之前已经有说话）
                     vad_silence_frames++;
                     
+                    // 🐛 调试日志：静音帧计数
+                    if (vad_silence_frames % 10 == 0) {
+                        ESP_LOGI(TAG, "🔇 静音帧计数: %d / %d", vad_silence_frames, VAD_SILENCE_FRAMES_REQUIRED);
+                    }
+                    
                     // 如果静音超过600ms，认为用户说完了
                     if (vad_silence_frames >= VAD_SILENCE_FRAMES_REQUIRED) {
-                        ESP_LOGI(TAG, "VAD检测到用户说话结束，录音长度: %.2f 秒",
+                        ESP_LOGI(TAG, "✅ VAD检测到用户说话结束，录音长度: %.2f 秒",
                                  audio_manager->getRecordingDuration());
                         audio_manager->stopRecording();
                         is_realtime_streaming = false;  // 停止实时流式传输
@@ -971,24 +998,32 @@ extern "C" void app_main(void)
                         // 只有在用户确实说话了才发送数据
                         size_t rec_len = 0;
                         audio_manager->getRecordingBuffer(rec_len);
+                        ESP_LOGI(TAG, "📊 录音缓冲区长度: %zu 样本 (%.2f 秒)", 
+                                 rec_len, (float)rec_len / SAMPLE_RATE);
+                        
                         if (user_started_speaking && rec_len > SAMPLE_RATE / 4) // 至少0.25秒的音频
                         {
+                            ESP_LOGI(TAG, "✅ 录音有效，发送到服务器");
                             // 发送录音结束事件
                             if (websocket_client != nullptr && websocket_client->isConnected())
                             {
                                 const char* end_msg = "{\"event\":\"recording_ended\"}";
                                 websocket_client->sendText(end_msg);
-                                ESP_LOGI(TAG, "发送录音结束事件");
+                                ESP_LOGI(TAG, "📤 发送录音结束事件");
                             }
                             
                             // 切换到等待响应状态
                             current_state = STATE_WAITING_RESPONSE;
                             audio_manager->resetResponsePlayedFlag(); // 重置播放标志
-                            ESP_LOGI(TAG, "等待服务器响应音频...");
+                            ESP_LOGI(TAG, "⏳ 等待服务器响应音频...");
                         }
                         else
                         {
-                            ESP_LOGI(TAG, "录音时间过短或用户未说话，重新开始录音");
+                            ESP_LOGW(TAG, "⚠️ 录音时间过短或用户未说话，重新开始录音");
+                            ESP_LOGI(TAG, "   - 用户说话标志: %d", user_started_speaking);
+                            ESP_LOGI(TAG, "   - 录音长度: %zu 样本", rec_len);
+                            ESP_LOGI(TAG, "   - 最小长度要求: %d 样本", SAMPLE_RATE / 4);
+                            
                             // 发送录音取消事件
                             if (websocket_client != nullptr && websocket_client->isConnected())
                             {
@@ -1005,6 +1040,7 @@ extern "C" void app_main(void)
                             if (is_continuous_conversation)
                             {
                                 recording_timeout_start = xTaskGetTickCount();
+                                ESP_LOGI(TAG, "🔄 连续对话模式：重新等待用户说话（超时%d秒）", RECORDING_TIMEOUT_MS / 1000);
                             }
                             vad_reset_trigger(vad_inst);
                             multinet->clean(mn_model_data);
@@ -1064,12 +1100,15 @@ extern "C" void app_main(void)
             // 这里只需要检查播放是否完成
             if (audio_manager->isResponsePlayed())
             {
+                ESP_LOGI(TAG, "🎵 响应音频播放完成，进入连续对话模式");
+                
                 // 🔁 AI回复完毕，进入连续对话模式
                 // 通知服务器准备接收下一轮对话
                 if (websocket_client != nullptr && websocket_client->isConnected())
                 {
                     const char* start_msg = "{\"event\":\"recording_started\"}";
                     websocket_client->sendText(start_msg);
+                    ESP_LOGI(TAG, "📤 发送新一轮录音开始事件");
                 }
                 
                 current_state = STATE_RECORDING;
@@ -1080,14 +1119,16 @@ extern "C" void app_main(void)
                 is_continuous_conversation = true;  // 标记为连续对话模式
                 user_started_speaking = false;
                 recording_timeout_start = xTaskGetTickCount();  // 开始超时计时
-                is_realtime_streaming = false;  // 在连续对话模式下，等待用户开始说话才开启流式传输
+                is_realtime_streaming = true;  // 🔧 修复：在连续对话模式下立即开启流式传输，不等待VAD
                 audio_manager->resetResponsePlayedFlag(); // 重置标志
                 // 重置VAD触发器状态
                 vad_reset_trigger(vad_inst);
                 // 重置命令词识别缓冲区
                 multinet->clean(mn_model_data);
-                ESP_LOGI(TAG, "进入连续对话模式，请在%d秒内继续说话...", RECORDING_TIMEOUT_MS / 1000);
-                ESP_LOGI(TAG, "💡 提示：1) 可以继续提问 2) 说“帮我开/关灯” 3) 说“拜拜”结束");
+                ESP_LOGI(TAG, "✅ 进入连续对话模式，请在%d秒内继续说话...", RECORDING_TIMEOUT_MS / 1000);
+                ESP_LOGI(TAG, "💡 提示：1) 可以继续提问 2) 说"帮我开/关灯" 3) 说"拜拜"结束");
+                ESP_LOGI(TAG, "🔍 状态：连续对话=%d, 实时传输=%d, 录音中=%d", 
+                         is_continuous_conversation, is_realtime_streaming, audio_manager->isRecording());
             }
         }
 

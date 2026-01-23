@@ -270,7 +270,12 @@ class WebSocketAudioServer:
                                             client_state["audio_tracker"],
                                         )
                                     ),
+                                    # 🗣️ 输入转录回调（用户说的话）
+                                    on_input_transcript=lambda text: print(f"📝 [{client_ip}] 语音识别结果: {text}"),
+                                    # 💬 输出转录回调（AI回复的文本）
+                                    on_output_transcript=lambda text: print(f"💭 [{client_ip}] AI文本回复: {text}", end="", flush=True),
                                     turn_detection_mode=TurnDetectionMode.MANUAL,
+                                    enable_verbose_logging=False,  # 关闭详细日志，保持简洁
                                 )
 
                                 # 连接到大模型
@@ -314,6 +319,10 @@ class WebSocketAudioServer:
                         # 🤖 触发LLM响应生成
                         if self.use_model and client_state["realtime_client"]:
                             try:
+                                print(f"\n{'='*60}")
+                                print(f"🎙️ [{client_ip}] 开始处理语音...")
+                                print(f"{'='*60}")
+                                
                                 # 📌 手动触发响应生成
                                 # 因为我们使用MANUAL模式，需要明确告诉大模型开始生成响应
                                 await client_state["realtime_client"].create_response()
@@ -338,9 +347,13 @@ class WebSocketAudioServer:
                                         - client_state["audio_tracker"]["last_time"]
                                         > 2.0
                                     ):
+                                        print(f"\n{'='*60}")
                                         print(
-                                            f"✅ [{client_ip}] 响应音频发送完成，总计: {client_state['audio_tracker']['total_sent']} 字节"
+                                            f"✅ [{client_ip}] 响应音频发送完成"
                                         )
+                                        print(f"   总音频大小: {client_state['audio_tracker']['total_sent']} 字节")
+                                        print(f"   音频时长: {client_state['audio_tracker']['total_sent'] / 2 / MODEL_SAMPLE_RATE:.2f} 秒")
+                                        print(f"{'='*60}\n")
                                         break
 
                                 # 如果没有收到任何音频响应，只打印警告
