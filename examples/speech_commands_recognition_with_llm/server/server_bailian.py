@@ -252,9 +252,13 @@ class WebSocketAudioServer:
             print(f"❌ 语音合成错误: {e}")
             return b""
 
-    async def handle_client(self, websocket, path):
+    async def handle_client(self, websocket, path=None):
         """
         🤝 处理客户端连接
+        
+        参数:
+            websocket: WebSocket 连接对象
+            path: 连接路径（兼容不同版本的 websockets 库）
         """
         client_ip = websocket.remote_address[0]
         print(f"\n🔗 新的客户端连接: {client_ip}")
